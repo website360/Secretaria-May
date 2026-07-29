@@ -1,0 +1,30 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+
+.env
+.env.local
+.env.*.local
+
+# Midia recebida no atendimento (audios, imagens, documentos)
+storage/
+
+*.log
+npm-debug.log*
+
+.DS_Store
+Thumbs.db
+
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+.vscode/
+.idea/
+
+# Permissoes locais do Claude Code: valem so para esta maquina.
+.claude/settings.local.json
+
+# Saida do build de verificacao (npm run build:check)
+.next-build/

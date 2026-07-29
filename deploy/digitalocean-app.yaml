@@ -1,0 +1,153 @@
+# Spec do DigitalOcean App Platform.
+#
+# Em vez de preencher cada campo no assistente, cole este arquivo em
+# Create App -> Edit Your App Spec. Ele ja cria os tres componentes com os
+# comandos e as variaveis certos.
+#
+# Antes de colar, troque:
+#   - SEU-USUARIO/secretaria-ia  pelo seu repositorio no GitHub
+#   - os valores marcados como TROQUE
+#
+# As variaveis do banco e do Redis usam a sintaxe ${componente.VARIAVEL}, que o
+# App Platform substitui sozinho pela string de conexao real. Voce nao precisa
+# copiar senha de lugar nenhum.
+
+name: secretaria-ia
+region: nyc
+
+# ---------------------------------------------------------------------------
+# Painel — o que atende no dominio
+# ---------------------------------------------------------------------------
+services:
+  - name: painel
+    github:
+      repo: SEU-USUARIO/secretaria-ia
+      branch: main
+      deploy_on_push: true
+    build_command: npm run build
+    run_command: npm run start
+    environment_slug: node-js
+    instance_size_slug: apps-s-1vcpu-1gb
+    instance_count: 1
+    http_port: 3000
+    health_check:
+      http_path: /login
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${banco.DATABASE_URL}
+      - key: REDIS_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${redis.DATABASE_URL}
+      - key: AUTH_SECRET
+        scope: RUN_AND_BUILD_TIME
+        type: SECRET
+        value: TROQUE-gere-com-openssl-rand-base64-32
+      - key: APP_ENCRYPTION_KEY
+        scope: RUN_AND_BUILD_TIME
+        type: SECRET
+        value: TROQUE-gere-com-openssl-rand-base64-32
+      - key: AUTH_TRUST_HOST
+        scope: RUN_AND_BUILD_TIME
+        value: "true"
+      # O App Platform preenche APP_URL com a URL publica do proprio app.
+      - key: APP_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${APP_URL}
+      - key: MEDIA_STORAGE_DIR
+        scope: RUN_AND_BUILD_TIME
+        value: /tmp/media
+      - key: SUPERADMIN_EMAIL
+        scope: RUN_AND_BUILD_TIME
+        value: TROQUE@seudominio.com.br
+      - key: SUPERADMIN_PASSWORD
+        scope: RUN_AND_BUILD_TIME
+        type: SECRET
+        value: TROQUE-uma-senha-forte
+
+# ---------------------------------------------------------------------------
+# Worker — processa as respostas da IA
+#
+# Componente do tipo `worker`: roda o tempo todo, sem porta e sem dominio.
+# E o que o cPanel nao tinha onde encaixar. Sem ele as mensagens chegam e ficam
+# gravadas, mas a secretaria nunca responde.
+# ---------------------------------------------------------------------------
+workers:
+  - name: worker
+    github:
+      repo: SEU-USUARIO/secretaria-ia
+      branch: main
+      deploy_on_push: true
+    build_command: npm run build
+    run_command: npm run worker
+    environment_slug: node-js
+    instance_size_slug: apps-s-1vcpu-1gb
+    instance_count: 1
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${banco.DATABASE_URL}
+      - key: REDIS_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${redis.DATABASE_URL}
+      - key: APP_ENCRYPTION_KEY
+        scope: RUN_AND_BUILD_TIME
+        type: SECRET
+        value: TROQUE-a-MESMA-do-painel
+      - key: APP_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${APP_URL}
+      - key: MEDIA_STORAGE_DIR
+        scope: RUN_AND_BUILD_TIME
+        value: /tmp/media
+
+# ---------------------------------------------------------------------------
+# Carga do banco — roda ANTES de cada deploy
+#
+# Aplica o schema e popula. As duas operacoes sao idempotentes: os planos e o
+# superadmin usam upsert, e a empresa demo so e criada se ainda nao existir.
+# Por isso pode rodar em todo deploy sem duplicar nada.
+# ---------------------------------------------------------------------------
+jobs:
+  - name: preparar-banco
+    kind: PRE_DEPLOY
+    github:
+      repo: SEU-USUARIO/secretaria-ia
+      branch: main
+    build_command: npm run build
+    run_command: npx prisma db push --skip-generate && npm run db:seed
+    environment_slug: node-js
+    instance_size_slug: apps-s-1vcpu-1gb
+    instance_count: 1
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_AND_BUILD_TIME
+        value: ${banco.DATABASE_URL}
+      - key: APP_ENCRYPTION_KEY
+        scope: RUN_AND_BUILD_TIME
+        type: SECRET
+        value: TROQUE-a-MESMA-do-painel
+      - key: SUPERADMIN_EMAIL
+        scope: RUN_AND_BUILD_TIME
+        value: TROQUE@seudominio.com.br
+      - key: SUPERADMIN_PASSWORD
+        scope: RUN_AND_BUILD_TIME
+        type: SECRET
+        value: TROQUE-uma-senha-forte
+
+# ---------------------------------------------------------------------------
+# Banco e Redis gerenciados
+#
+# `engine: REDIS` cobre tambem o Valkey, que e o que a DigitalOcean entrega
+# hoje sob o nome "Caching". E compativel com o Redis para o que usamos aqui:
+# filas do BullMQ e pub/sub.
+# ---------------------------------------------------------------------------
+databases:
+  - name: banco
+    engine: PG
+    version: "16"
+    production: false
+
+  - name: redis
+    engine: REDIS
+    production: false

@@ -1,0 +1,114 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg: 247 248 250;
+    --surface: 255 255 255;
+    --elevated: 250 250 252;
+    --line: 226 229 235;
+    --ink: 22 26 34;
+    --muted: 108 116 132;
+    --brand: 79 70 229;
+    --brand-ink: 255 255 255;
+  }
+
+  .dark {
+    --bg: 12 14 19;
+    --surface: 20 23 30;
+    --elevated: 27 31 40;
+    --line: 42 47 59;
+    --ink: 233 236 242;
+    --muted: 140 149 166;
+    --brand: 129 122 255;
+    --brand-ink: 12 14 19;
+  }
+
+  * {
+    @apply border-line;
+  }
+
+  body {
+    @apply bg-bg text-ink antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04";
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-line;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-muted/50;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-line bg-surface;
+  }
+
+  .label {
+    @apply mb-1.5 block text-sm font-medium text-ink;
+  }
+
+  .hint {
+    @apply mt-1.5 text-xs leading-relaxed text-muted;
+  }
+
+  .input {
+    @apply w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink
+      outline-none transition placeholder:text-muted/60
+      focus:border-brand focus:ring-2 focus:ring-brand/20
+      disabled:cursor-not-allowed disabled:opacity-60;
+  }
+
+  .textarea {
+    @apply input resize-y leading-relaxed;
+    min-height: 96px;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm
+      font-medium transition disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply btn bg-brand text-brand-ink hover:brightness-110 active:brightness-95;
+  }
+
+  .btn-secondary {
+    @apply btn border border-line bg-surface text-ink hover:bg-elevated;
+  }
+
+  .btn-ghost {
+    @apply btn text-muted hover:bg-elevated hover:text-ink;
+  }
+
+  .btn-danger {
+    @apply btn bg-red-600 text-white hover:bg-red-700;
+  }
+
+  .badge {
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium;
+  }
+
+  .page-title {
+    @apply text-xl font-semibold tracking-tight text-ink;
+  }
+
+  .page-subtitle {
+    @apply mt-1 text-sm text-muted;
+  }
+}
+
+/* Alinha a barra de rolagem do inbox ao fim da lista sem JS extra. */
+.scroll-anchor-bottom {
+  overflow-anchor: auto;
+}

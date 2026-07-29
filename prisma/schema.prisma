@@ -1,0 +1,544 @@
+// Secretaria IA - SaaS de atendimento com IA para WhatsApp e Instagram Direct.
+//
+// Multi-tenant por banco unico: toda tabela de dominio carrega `companyId` e
+// TODA query precisa passar por ele. Os helpers em src/lib/tenant.ts existem
+// justamente para nao deixar isso na mao de quem escreve a query.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  SUPERADMIN // opera o SaaS inteiro, nao pertence a nenhuma empresa
+  OWNER      // dono da empresa: billing, planos, usuarios, tudo
+  ADMIN      // configura IA e canais, gerencia usuarios
+  AGENT      // so atende no inbox
+}
+
+enum ChannelType {
+  EVOLUTION_GO    // Evolution Go (Go + whatsmeow, self-hosted)
+  EVOLUTION       // Evolution API (Node + Baileys, self-hosted)
+  ZAPI            // Z-API (WhatsApp nao-oficial, SaaS)
+  META_WHATSAPP   // WhatsApp Cloud API (oficial)
+  INSTAGRAM       // Instagram Direct via Meta Graph API
+}
+
+enum ChannelStatus {
+  DISCONNECTED
+  CONNECTING    // aguardando leitura do QR code
+  CONNECTED
+  ERROR
+}
+
+enum ConversationStatus {
+  BOT       // a secretaria IA esta conduzindo
+  QUEUED    // aguardando um humano assumir
+  ASSIGNED  // um agente assumiu
+  RESOLVED  // encerrada
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum SenderType {
+  CONTACT
+  AI
+  AGENT
+  SYSTEM // notas internas e eventos ("Fulano assumiu o atendimento")
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  AUDIO
+  VIDEO
+  DOCUMENT
+  STICKER
+  LOCATION
+  CONTACT_CARD
+  UNKNOWN
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+/// Estagio do processamento de midia recebida (audio, imagem, documento).
+/// A IA so responde a uma mensagem de midia depois que ela sai de PENDING.
+enum MediaStatus {
+  NONE       // mensagem sem midia
+  PENDING    // aguardando download e interpretacao
+  READY      // transcrito/descrito com sucesso
+  FAILED     // nao foi possivel interpretar; a IA e avisada disso
+  SKIPPED    // interpretacao desligada na configuracao da empresa
+}
+
+enum KnowledgeType {
+  TEXT // bloco livre de conhecimento
+  FAQ  // par pergunta/resposta
+  FILE // conteudo extraido de um arquivo enviado
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+}
+
+// ---------------------------------------------------------------------------
+// Plataforma (superadmin)
+// ---------------------------------------------------------------------------
+
+/// Configuracao global do SaaS. Chave/valor com flag de criptografia, usada
+/// principalmente para guardar a API key da OpenAI fora do alcance dos tenants.
+model GlobalSetting {
+  key       String   @id
+  value     String   @db.Text
+  encrypted Boolean  @default(false)
+  updatedAt DateTime @updatedAt
+
+  @@map("global_settings")
+}
+
+model Plan {
+  id          String  @id @default(cuid())
+  name        String
+  slug        String  @unique
+  description String?
+  priceCents  Int     @default(0)
+  /// Limites aplicados em runtime. `-1` significa ilimitado.
+  maxUsers            Int @default(1)
+  maxChannels         Int @default(1)
+  maxMonthlyMessages  Int @default(1000)
+  maxKnowledgeItems   Int @default(50)
+  /// Canais que o plano libera. Vazio = todos.
+  allowedChannels ChannelType[]
+  isActive        Boolean      @default(true)
+  sortOrder       Int          @default(0)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  subscriptions Subscription[]
+
+  @@map("plans")
+}
+
+// ---------------------------------------------------------------------------
+// Tenant
+// ---------------------------------------------------------------------------
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  document  String? // CNPJ
+  phone     String?
+  email     String?
+  timezone  String   @default("America/Sao_Paulo")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subscription   Subscription?
+  users          User[]
+  channels       Channel[]
+  contacts       Contact[]
+  conversations  Conversation[]
+  messages       Message[]
+  aiAgent        AiAgent?
+  knowledgeItems KnowledgeItem[]
+  tags           Tag[]
+  quickReplies   QuickReply[]
+  usageCounters  UsageCounter[]
+  auditLogs      AuditLog[]
+
+  @@map("companies")
+}
+
+model Subscription {
+  id        String             @id @default(cuid())
+  companyId String             @unique
+  planId    String
+  status    SubscriptionStatus @default(TRIALING)
+  startedAt DateTime           @default(now())
+  /// Fim do periodo vigente. Null = sem expiracao (uso interno / cortesia).
+  currentPeriodEnd DateTime?
+  canceledAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  plan    Plan    @relation(fields: [planId], references: [id])
+
+  @@index([planId])
+  @@map("subscriptions")
+}
+
+/// Contador mensal de uso por empresa, para aplicar os limites do plano sem
+/// varrer a tabela de mensagens. `period` no formato "YYYY-MM".
+model UsageCounter {
+  id        String @id @default(cuid())
+  companyId String
+  period    String
+  messagesIn  Int @default(0)
+  messagesOut Int @default(0)
+  aiReplies   Int @default(0)
+  aiTokensIn  Int @default(0)
+  aiTokensOut Int @default(0)
+  /// Segundos de audio transcritos. A transcricao e cobrada por minuto, nao
+  /// por token, entao precisa de contador proprio para o custo fechar.
+  audioSeconds    Int @default(0)
+  imagesAnalyzed  Int @default(0)
+  documentsRead   Int @default(0)
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, period])
+  @@map("usage_counters")
+}
+
+model User {
+  id           String    @id @default(cuid())
+  /// Null apenas para SUPERADMIN.
+  companyId    String?
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         UserRole  @default(AGENT)
+  avatarUrl    String?
+  isActive     Boolean   @default(true)
+  lastSeenAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  company               Company?       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  assignedConversations Conversation[] @relation("AssignedAgent")
+  messages              Message[]
+  auditLogs             AuditLog[]
+
+  @@index([companyId])
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// Canais
+// ---------------------------------------------------------------------------
+
+model Channel {
+  id        String        @id @default(cuid())
+  companyId String
+  name      String
+  type      ChannelType
+  status    ChannelStatus @default(DISCONNECTED)
+  /// Identificador da conta no provedor: numero do WhatsApp, phone_number_id
+  /// da Meta ou ig id. Preenchido depois da conexao.
+  externalId String?
+  /// Credenciais do provedor, criptografadas com AES-256-GCM.
+  /// Formato: ver src/channels/types.ts (ChannelCredentials).
+  credentials String? @db.Text
+  /// Token aleatorio que faz parte da URL de webhook, para nao aceitar
+  /// payload de qualquer origem.
+  webhookToken String @unique @default(cuid())
+  /// Se false, a IA nao responde neste canal (so humanos).
+  aiEnabled Boolean @default(true)
+  lastError String? @db.Text
+  lastSyncAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+  messages      Message[]
+
+  @@index([companyId])
+  @@map("channels")
+}
+
+// ---------------------------------------------------------------------------
+// Atendimento
+// ---------------------------------------------------------------------------
+
+model Contact {
+  id        String  @id @default(cuid())
+  companyId String
+  name      String?
+  /// Telefone E.164 sem "+", quando o canal for WhatsApp.
+  phone     String?
+  /// Identificador do contato no provedor (jid do WhatsApp, IGSID etc).
+  externalId String
+  avatarUrl String?
+  email     String?
+  notes     String? @db.Text
+  isBlocked Boolean @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+
+  @@unique([companyId, externalId])
+  @@index([companyId, phone])
+  @@map("contacts")
+}
+
+model Conversation {
+  id        String             @id @default(cuid())
+  companyId String
+  channelId String
+  contactId String
+  status    ConversationStatus @default(BOT)
+  assignedUserId String?
+  assignedAt     DateTime?
+  /// Marcado quando a IA (ou um agente) pede transferencia; usado para
+  /// ordenar a fila e mostrar o motivo para quem for assumir.
+  handoffReason String?
+  lastMessageAt   DateTime @default(now())
+  lastMessagePreview String?
+  unreadCount     Int      @default(0)
+  /// Resumo curto da conversa mantido pela IA, para nao reenviar o historico
+  /// inteiro a cada resposta em conversas longas.
+  aiSummary String? @db.Text
+  closedAt  DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company      Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  channel      Channel           @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  contact      Contact           @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  assignedUser User?             @relation("AssignedAgent", fields: [assignedUserId], references: [id], onDelete: SetNull)
+  messages     Message[]
+  tags         ConversationTag[]
+
+  @@index([companyId, status, lastMessageAt])
+  @@index([companyId, assignedUserId])
+  @@index([channelId, contactId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String           @id @default(cuid())
+  companyId      String
+  conversationId String
+  channelId      String
+  direction      MessageDirection
+  senderType     SenderType
+  /// Preenchido quando senderType = AGENT.
+  senderUserId   String?
+  type           MessageType      @default(TEXT)
+  content        String           @db.Text
+  /// URL original do provedor. Costuma expirar em horas — serve so como
+  /// fallback; o que persiste e `mediaStorageKey`.
+  mediaUrl       String?
+  mediaMimeType  String?
+  mediaFileName  String?
+  mediaSizeBytes Int?
+  /// Chave do arquivo baixado e guardado por nos (ver src/lib/storage.ts).
+  /// Servido em /api/media/{messageId}, so para a equipe da propria empresa.
+  mediaStorageKey String?
+  mediaStatus     MediaStatus @default(NONE)
+  /// Transcricao do audio ou descricao da imagem. E ISTO que a IA le — o
+  /// `content` de uma midia e apenas um rotulo ("[audio recebido]").
+  transcript      String?  @db.Text
+  mediaError      String?  @db.Text
+  mediaDurationSeconds Int?
+  /// Id da mensagem no provedor, usado para deduplicar webhooks reentregues.
+  externalId     String?
+  status         MessageStatus    @default(PENDING)
+  failureReason  String?          @db.Text
+  /// Nota interna: visivel so para a equipe, nunca enviada ao contato.
+  isInternal     Boolean          @default(false)
+  aiTokensIn     Int?
+  aiTokensOut    Int?
+  createdAt      DateTime         @default(now())
+
+  company      Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  channel      Channel      @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  senderUser   User?        @relation(fields: [senderUserId], references: [id], onDelete: SetNull)
+
+  @@unique([channelId, externalId])
+  @@index([conversationId, createdAt])
+  @@index([companyId, createdAt])
+  @@map("messages")
+}
+
+model Tag {
+  id        String   @id @default(cuid())
+  companyId String
+  name      String
+  color     String   @default("#6366f1")
+  createdAt DateTime @default(now())
+
+  company       Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversations ConversationTag[]
+
+  @@unique([companyId, name])
+  @@map("tags")
+}
+
+model ConversationTag {
+  conversationId String
+  tagId          String
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  tag          Tag          @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, tagId])
+  @@map("conversation_tags")
+}
+
+/// Respostas rapidas do time humano (atalho "/" no inbox).
+model QuickReply {
+  id        String   @id @default(cuid())
+  companyId String
+  shortcut  String
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, shortcut])
+  @@map("quick_replies")
+}
+
+// ---------------------------------------------------------------------------
+// Secretaria IA
+// ---------------------------------------------------------------------------
+
+/// Configuracao da secretaria de uma empresa. Uma por empresa.
+model AiAgent {
+  id        String @id @default(cuid())
+  companyId String @unique
+
+  name        String  @default("Secretaria")
+  /// Descricao do negocio usada como contexto no system prompt.
+  businessInfo String? @db.Text
+  /// Instrucoes de personalidade e regras de atendimento escritas pelo cliente.
+  persona      String  @db.Text @default("Voce e uma secretaria virtual cordial, objetiva e prestativa.")
+  /// Instrucoes extras montadas pelo cliente (o que pode e o que nao pode).
+  guidelines   String? @db.Text
+
+  model       String  @default("gpt-4o-mini")
+  temperature Float   @default(0.4)
+  maxTokens   Int     @default(600)
+  /// Quantas mensagens anteriores entram no contexto de cada resposta.
+  historyWindow Int   @default(20)
+
+  greetingMessage String? @db.Text
+  fallbackMessage String  @db.Text @default("Nao consegui entender. Vou chamar um atendente para te ajudar.")
+  handoffMessage  String  @db.Text @default("Ja estou transferindo voce para um de nossos atendentes. Um momento, por favor.")
+  offHoursMessage String? @db.Text
+
+  /// Ligada/desligada globalmente para a empresa.
+  isEnabled Boolean @default(true)
+
+  // --- Multimodal: entender o cliente independente de como ele fala ---------
+
+  /// Transcreve audios recebidos antes de responder.
+  transcribeAudio Boolean @default(true)
+  /// Le e descreve imagens recebidas (inclui o texto que aparece nelas).
+  analyzeImages   Boolean @default(true)
+  /// Extrai o texto de documentos recebidos (PDF e arquivos de texto).
+  readDocuments   Boolean @default(true)
+  /// Modelo usado para transcricao de audio.
+  transcriptionModel String @default("gpt-4o-mini-transcribe")
+  /// Modelo com visao usado para interpretar imagens.
+  visionModel        String @default("gpt-4o-mini")
+
+  // --- Humanizacao ---------------------------------------------------------
+
+  /// Quebra respostas longas em mensagens curtas, como uma pessoa digitaria.
+  splitLongReplies Boolean @default(true)
+  /// Simula o tempo de digitacao entre as mensagens (e mostra "digitando..."
+  /// nos canais que suportam).
+  simulateTyping Boolean @default(true)
+  /// Velocidade da digitacao simulada, em caracteres por segundo.
+  typingCharsPerSecond Int @default(28)
+  /// Teto do atraso por mensagem, em milissegundos, para nao deixar o cliente
+  /// esperando quando a resposta for longa.
+  maxTypingDelayMs Int @default(4500)
+  /// Segundos de espera antes de responder, para agrupar mensagens que o
+  /// contato manda picotadas. 0 desliga o agrupamento.
+  debounceSeconds Int @default(6)
+  /// Palavras que forcam transferencia imediata para humano.
+  handoffKeywords String[] @default(["atendente", "humano", "falar com alguem", "pessoa"])
+  /// Depois de N respostas sem resolver, transfere. 0 desliga.
+  maxTurnsBeforeHandoff Int @default(0)
+  /// Horario de atendimento humano. Fora dele a IA avisa o offHoursMessage.
+  /// Formato: { "mon": ["08:00","18:00"], ... } — ausente = fechado.
+  businessHours Json?
+  /// Fora do horario, transferir para fila mesmo assim?
+  queueOutsideHours Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("ai_agents")
+}
+
+/// Base de conhecimento da secretaria. Cada item vira um trecho recuperavel
+/// por similaridade na hora de responder.
+model KnowledgeItem {
+  id        String        @id @default(cuid())
+  companyId String
+  type      KnowledgeType @default(TEXT)
+  title     String
+  content   String        @db.Text
+  /// Preenchido quando type = FAQ.
+  question  String?       @db.Text
+  sourceName String?
+  isActive  Boolean       @default(true)
+  /// Embedding do conteudo (text-embedding-3-small, 1536 dims).
+  /// Guardado como array de float: a base de conhecimento por tenant e
+  /// pequena o suficiente para ranquear em memoria. Se crescer, migrar para
+  /// pgvector trocando so src/ai/knowledge.ts.
+  embedding Float[]
+  /// Hash do conteudo para nao reembeddar o que nao mudou.
+  contentHash String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, isActive])
+  @@map("knowledge_items")
+}
+
+// ---------------------------------------------------------------------------
+// Auditoria
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  companyId String?
+  userId    String?
+  action    String
+  entity    String?
+  entityId  String?
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  company Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, createdAt])
+  @@map("audit_logs")
+}
